@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"vole/internal/core/procargs"
 	"vole/internal/i18n"
 )
 
@@ -27,6 +28,9 @@ type Proc struct {
 	CPU       float64   // 最近一个采样间隔的 CPU 占用 %，单核满载 = 100，可超过 100
 	MemBytes  uint64    // 常驻内存（RSS）
 	Started   time.Time // 启动时间（秒级），和 PID 一起唯一标识一个进程，防 PID 复用
+	// Script 是解释器在跑的脚本（如 python3 train.py 的 "train.py"），ScriptKey 是它的绝对路径等识别用的值，
+	// 见 procargs.Script；不是解释器、或读不到参数（别的用户的进程）时为空。
+	Script, ScriptKey string
 }
 
 // Options 控制采集。
@@ -128,18 +132,19 @@ type key struct {
 	started time.Time
 }
 
-type detail struct{ user, path string }
+type detail struct{ user, path, script, scriptKey string }
 
-// sampler 记住上一次各进程的累计 CPU 时间，用差值算瞬时占用；缓存路径和用户名。
+// sampler 记住上一次各进程的累计 CPU 时间，用差值算瞬时占用；缓存路径、用户名和脚本。
 type sampler struct {
 	run     runFunc
+	args    func(pid int) (procargs.Args, error) // 读进程参数，测试里替换
 	prev    map[key]time.Duration
 	prevAt  time.Time
 	details map[key]detail
 }
 
 func newSampler(run runFunc) *sampler {
-	return &sampler{run: run, prev: map[key]time.Duration{}, details: map[key]detail{}}
+	return &sampler{run: run, args: procargs.Read, prev: map[key]time.Duration{}, details: map[key]detail{}}
 }
 
 // scanFields 是全量扫描的列：都是便宜字段（不含路径，路径要逐个读进程参数，贵）。
@@ -199,7 +204,13 @@ func (s *sampler) sample(ctx context.Context, now time.Time, opts Options) ([]Pr
 		for _, c := range picked {
 			k := key{c.row.pid, c.row.started}
 			if _, ok := s.details[k]; !ok {
-				s.details[k] = got[c.row.pid]
+				d := got[c.row.pid]
+				// 解释器在跑哪个脚本：读参数是一次 sysctl，很便宜，也只对新进入列表的进程读一次。
+				// 相对路径的脚本按启动时的 PWD 补全（读工作目录要 lsof，贵，留给需要时再查）。
+				if a, err := s.args(c.row.pid); err == nil {
+					d.script, d.scriptKey = procargs.Script(a.Argv, a.Getenv("PWD"))
+				}
+				s.details[k] = d
 			}
 		}
 	}
@@ -218,7 +229,7 @@ func (s *sampler) sample(ctx context.Context, now time.Time, opts Options) ([]Pr
 		}
 		list = append(list, Proc{
 			PID: c.row.pid, PPID: c.row.ppid, UID: c.row.uid, User: d.user, Name: name, Path: d.path,
-			CPU: c.cpu, MemBytes: c.row.rss * 1024, Started: c.row.started,
+			CPU: c.cpu, MemBytes: c.row.rss * 1024, Started: c.row.started, Script: d.script, ScriptKey: d.scriptKey,
 		})
 	}
 	return list, nil

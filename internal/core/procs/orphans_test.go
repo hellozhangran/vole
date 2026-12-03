@@ -92,3 +92,18 @@ func TestKillOrphansReal(t *testing.T) {
 		t.Fatal("路径不对的、父进程还在的都不能动")
 	}
 }
+
+func TestParseCwd(t *testing.T) {
+	out := []byte("p123\nfcwd\nn/Users/a/My Proj\n")
+	if got := parseCwd(out); got != "/Users/a/My Proj" {
+		t.Fatalf("%q", got)
+	}
+	if got := parseCwd([]byte("p1\nftxt\nn/bin/x\n")); got != "" {
+		t.Fatalf("不是 cwd 那条：%q", got)
+	}
+	// 真的查自己：和 os.Getwd 一样
+	wd, _ := os.Getwd()
+	if got := Cwd(context.Background(), os.Getpid()); got != wd {
+		t.Fatalf("Cwd(self) = %q，want %q", got, wd)
+	}
+}

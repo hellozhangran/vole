@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"vole/internal/core/procargs"
 	"vole/internal/i18n"
 )
 
@@ -31,13 +33,22 @@ type LaunchJob struct {
 type Explanation struct {
 	Chain []Ancestor // 从父进程一直上溯到 launchd（PID 1），近的在前
 	Job   *LaunchJob // 查不到时为 nil
+	Args  []string   // 完整命令行（别的用户的进程读不到，为空）
+	Cwd   string     // 工作目录（查不到为空）
 }
 
 // Explain 查进程的父进程链和所属 launchd 任务。
 // 父进程链来自 ps；launchd 任务来自 `launchctl print system` 和 `launchctl print gui/<uid>` 列出的带 PID 的任务，
 // 先找进程自己、再沿父进程链往上找第一个是 launchd 任务的祖先；plist 路径来自 `launchctl print <domain>/<label>`。
 func Explain(ctx context.Context, p Proc, uid int) (Explanation, error) {
-	return explain(ctx, p, uid, runPS, runLaunchctl)
+	ex, err := explain(ctx, p, uid, runPS, runLaunchctl)
+	if err == nil {
+		if a, e := procargs.Read(p.PID); e == nil {
+			ex.Args = a.Argv
+		}
+		ex.Cwd = Cwd(ctx, p.PID)
+	}
+	return ex, err
 }
 
 func runLaunchctl(ctx context.Context, args ...string) ([]byte, error) {

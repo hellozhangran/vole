@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"vole/internal/core/procargs"
 )
 
 func TestParseCPUTime(t *testing.T) {
@@ -91,6 +93,14 @@ func TestSamplerCPUFromDeltas(t *testing.T) {
 		details: []byte("10 alice /bin/busy\n20 alice /Applications/X.app/Contents/MacOS/X\n30 root /usr/libexec/idle\n40 alice /bin/new\n"),
 	}
 	s := newSampler(f.run)
+	var argsRead []int
+	s.args = func(pid int) (procargs.Args, error) { // 10 在跑 python 脚本；别的读不到（别的用户的进程）
+		argsRead = append(argsRead, pid)
+		if pid == 10 {
+			return procargs.Args{Argv: []string{"python3", "train.py"}, Env: []string{"PWD=/Users/alice/proj"}}, nil
+		}
+		return procargs.Args{}, errors.New("EPERM")
+	}
 	t0 := time.Now()
 	extra := &PIDSet{}
 	extra.Set(30, true)
@@ -110,6 +120,12 @@ func TestSamplerCPUFromDeltas(t *testing.T) {
 	}
 	if list[1].Name != "X" || list[1].User != "alice" || list[1].MemBytes != 900*1024 {
 		t.Fatalf("细节不对：%+v", list[1])
+	}
+	if list[0].Script != "train.py" || list[0].ScriptKey != "/Users/alice/proj/train.py" || list[1].Script != "" {
+		t.Fatalf("脚本：%+v", list[:2])
+	}
+	if n := strings.Count(fmt.Sprint(argsRead), "10"); n != 1 {
+		t.Fatalf("参数只对新进入列表的进程读一次：%v", argsRead)
 	}
 	// 路径只对新进入列表的进程查：第二次只该补查没缓存过的
 	var detailCalls []string
