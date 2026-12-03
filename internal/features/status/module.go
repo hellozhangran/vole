@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"vole/internal/core/procs"
+	"vole/internal/core/runaway"
+	"vole/internal/core/settings"
 	core "vole/internal/core/status"
 	"vole/internal/i18n"
 	"vole/internal/kit"
@@ -52,9 +54,20 @@ type Module struct {
 
 	sortBy sortCol
 	desc   bool
+
+	// 失控进程提醒（外壳在后台巡检）：可为 nil
+	run    *runaway.Board
+	ignore func(settings.Command) error // 「忽略这个命令」：写进设置、从当前结果里去掉
+	focus  int                          // 点通知后要定位的 PID，等它出现在进程表里就固定到顶部
 }
 
 var _ module.Module = (*Module)(nil)
+
+// WithRunaway 接上失控进程提醒：进程表给可疑进程加标签，行菜单里可以忽略命令，点通知后定位到那一行。
+func (m *Module) WithRunaway(b *runaway.Board, ignore func(settings.Command) error) *Module {
+	m.run, m.ignore = b, ignore
+	return m
+}
 
 // New 创建状态模块：src 给卡片数据，procSrc 给进程表。
 func New(src core.Source, procSrc procs.Source) *Module {
@@ -69,6 +82,7 @@ func (m *Module) Init(h module.Host) { m.tasks = h.Tasks() }
 // OnActivate 切到状态 tab：启动采集（出过不可恢复的错误时等用户点重试）。
 func (m *Module) OnActivate() {
 	m.active = true
+	m.takeFocus()
 	if !m.running && m.err == nil {
 		m.start()
 	}

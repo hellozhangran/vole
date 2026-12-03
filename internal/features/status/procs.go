@@ -15,6 +15,8 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"vole/internal/core/procs"
+	"vole/internal/core/runaway"
+	"vole/internal/core/settings"
 	"vole/internal/task"
 )
 
@@ -128,6 +130,17 @@ func (m *Module) stopProcs() {
 func (m *Module) onProcs(list []procs.Proc) {
 	t := &m.pt
 	t.list, t.err = list, nil
+	m.takeFocus()
+	if m.focus != 0 { // 点通知要定位的进程出现了：固定到顶部
+		for _, p := range list {
+			if p.PID == m.focus {
+				if !m.pinned(p) {
+					m.togglePin(p)
+				}
+				m.focus = 0
+			}
+		}
+	}
 	alive := map[pinKey]bool{}
 	warn, hot := map[pinKey]int{}, map[pinKey]int{}
 	for _, p := range list {
@@ -149,7 +162,34 @@ func (m *Module) onProcs(list []procs.Proc) {
 	}
 }
 
+// takeFocus 取走点通知要定位的 PID，先让采集器把它带上（不在前 50 也要采到）。
+func (m *Module) takeFocus() {
+	if pid := m.run.TakeFocus(); pid != 0 {
+		m.focus = pid
+		m.pt.pinSet.Set(pid, true)
+	}
+}
+
+// suspect 是这一行对应的失控进程（外壳的巡检结果）。
+func (m *Module) suspect(p procs.Proc) (runaway.Suspect, bool) {
+	if m.run == nil {
+		return runaway.Suspect{}, false
+	}
+	return m.run.Find(p)
+}
+
+// command 是「忽略这个命令」要记的：可疑进程用巡检补全的信息，其余用进程表采到的。
+func (m *Module) command(p procs.Proc) settings.Command {
+	if s, ok := m.suspect(p); ok {
+		return s.Command()
+	}
+	return settings.Command{Path: p.Path, Script: p.ScriptKey}
+}
+
 func (m *Module) levelOf(p procs.Proc) level {
+	if _, ok := m.suspect(p); ok {
+		return levelHot // 失控进程一律标红
+	}
 	k := keyOf(p)
 	switch {
 	case m.pt.hot[k] >= sustain:
@@ -261,6 +301,15 @@ func (m *Module) procMenu(menu *ui.Menu, p procs.Proc) {
 	if menu.Item(i18n.T("在 Finder 中显示")).Disabled(target == "").Chosen() {
 		m.act.reveal(target)
 	}
+	if m.ignore != nil {
+		// 「忽略这个命令」：按程序路径 + 脚本记，失控进程提醒以后不再报它（设置里可以取消）
+		if menu.Item(i18n.T("忽略这个命令")).Disabled(p.Path == "").Chosen() {
+			if err := m.ignore(m.command(p)); err != nil {
+				a := m.act
+				a.spawn(func() { a.alert(i18n.T("保存设置失败："), err.Error()) })
+			}
+		}
+	}
 	menu.Separator()
 	if menu.Item(i18n.T("复制进程名称")).Chosen() {
 		m.act.copyText(p.Name)
@@ -351,6 +400,8 @@ func explainText(p procs.Proc, ex procs.Explanation, now time.Time) string {
 		}
 	}
 	add(i18n.T("可执行文件"), p.Path)
+	add(i18n.T("命令行"), strings.Join(ex.Args, " "))
+	add(i18n.T("工作目录"), ex.Cwd)
 	if !p.Started.IsZero() {
 		add(i18n.T("启动时间"), p.Started.Format("2006-01-02 15:04:05")+i18n.T("（已运行 ")+ui2.UptimeText(now.Sub(p.Started))+i18n.T("）"))
 	}

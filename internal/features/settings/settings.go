@@ -7,6 +7,9 @@ package settings
 
 import (
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 
@@ -32,6 +35,8 @@ type Options struct {
 	Relaunch func() // 重启 Vole（mygo.App.Relaunch）
 	// Resolve 是选了某个语言后下次启动会用的语言（默认 i18n.Resolve，测试里换成固定的）。
 	Resolve func(choice string) i18n.Lang
+	// Alerts 打开 / 关闭失控进程提醒（外壳开始 / 停止巡检）；nil 时不显示这一项。
+	Alerts func(on bool)
 }
 
 // Panel 是设置面板。
@@ -44,6 +49,8 @@ type Panel struct {
 	loginOn  bool
 	loginErr string
 	saveErr  string
+	alertsOn bool            // 失控进程提醒开着
+	ignored  []store.Command // 已忽略的命令
 }
 
 // New 创建设置面板。
@@ -58,6 +65,7 @@ func New(o Options) *Panel {
 func (p *Panel) Open() {
 	s, err := store.Load(p.o.Path)
 	p.lang, p.saveErr, p.loginErr = s.Lang, "", ""
+	p.alertsOn, p.ignored = !s.RunawayOff, s.Ignored
 	if err != nil {
 		p.saveErr = i18n.T("设置文件读不了，已按默认设置显示：") + err.Error()
 	}
@@ -97,6 +105,9 @@ func (p *Panel) View(c *ui.Context, open *bool) {
 			p.fdaRow(c, t)
 			p.langRow(c, t)
 			p.loginRow(c, t)
+			if p.o.Alerts != nil {
+				p.alertsRow(c, t)
+			}
 		})
 	})
 }
@@ -194,7 +205,7 @@ func (p *Panel) setLang(code string) {
 	if code == p.lang {
 		return
 	}
-	if err := store.Save(p.o.Path, store.Settings{Lang: code}); err != nil {
+	if _, err := store.Update(p.o.Path, func(s *store.Settings) { s.Lang = code }); err != nil {
 		p.saveErr = i18n.T("保存设置失败：") + err.Error()
 		return
 	}
@@ -207,7 +218,7 @@ func (p *Panel) loginRow(c *ui.Context, t kit.Theme) {
 	if p.o.Login.Disabled != "" {
 		desc = p.o.Login.Disabled
 	}
-	row(c, t, "login", i18n.T("开机自动启动"), desc, true, func() {
+	row(c, t, "login", i18n.T("开机自动启动"), desc, p.o.Alerts == nil, func() {
 		if p.loginErr != "" {
 			ui.Text(c, p.loginErr).FontSize(kit.TextSecondary).TextColor(red).MaxLines(2).FillWidth()
 		}
@@ -250,4 +261,63 @@ func switchView(c *ui.Context, on, disabled bool) {
 	if disabled {
 		el.Opacity(0.4)
 	}
+}
+
+// alertsRow：「失控进程提醒」开关，下面列出已忽略的命令，每个可以取消忽略。
+func (p *Panel) alertsRow(c *ui.Context, t kit.Theme) {
+	desc := i18n.T("持续 5 分钟占满一个核左右或更多、或父进程已退出还在高占用的进程：菜单栏图标变橙，并发一条通知")
+	row(c, t, "alerts", i18n.T("失控进程提醒"), desc, true, func() {
+		if len(p.ignored) == 0 {
+			return
+		}
+		ui.Text(c, i18n.T("已忽略的命令")).FontSize(kit.TextSecondary).FontWeight(kit.WeightSemibold).TextColor(t.Muted).Margin(6, 0, 0, 0).SingleLine()
+		for _, cmd := range p.ignored {
+			ui.Row(c.Key("ignored-" + cmd.Path + "\x00" + cmd.Script)).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, commandText(cmd)).Font(kit.Mono).FontSize(kit.TextSecondary).TextColor(t.Muted).
+					SingleLine().Ellipsis("…").Grow(1).MinWidth(0).Tooltip(cmd.Path + " " + cmd.Script)
+				b := ui.ButtonBase(c.Key("unignore")).Label(i18n.T("取消忽略")+" "+commandText(cmd)).Padding(2, 8).Radius(kit.RadiusS)
+				if b.Hovered() {
+					b.Background(t.Hover)
+				}
+				b.Children(func() { ui.Text(c, i18n.T("取消忽略")).FontSize(kit.TextSecondary).TextColor(green).SingleLine() })
+				b.OnClick(func() { p.unignore(cmd) })
+			})
+		}
+	}, func() {
+		b := ui.ButtonBase(c.Key("alerts-switch")).Label(i18n.T("失控进程提醒开关"))
+		b.Children(func() { switchView(c, p.alertsOn, false) })
+		b.OnClick(func() {
+			on := !p.alertsOn
+			if _, err := store.Update(p.o.Path, func(s *store.Settings) { s.RunawayOff = !on }); err != nil {
+				p.saveErr = i18n.T("保存设置失败：") + err.Error()
+				return
+			}
+			p.alertsOn = on
+			p.o.Alerts(on)
+		})
+	})
+}
+
+// unignore 把命令从忽略列表里去掉。
+func (p *Panel) unignore(cmd store.Command) {
+	s, err := store.Update(p.o.Path, func(s *store.Settings) {
+		s.Ignored = slices.DeleteFunc(s.Ignored, func(x store.Command) bool { return x == cmd })
+	})
+	if err != nil {
+		p.saveErr = i18n.T("保存设置失败：") + err.Error()
+		return
+	}
+	p.ignored = s.Ignored // 巡检每轮都读设置，下一轮起这个命令又会被提醒
+}
+
+// commandText 是忽略列表里一个命令的写法：「python3 · train.py」。
+func commandText(c store.Command) string {
+	name := filepath.Base(c.Path)
+	switch {
+	case c.Script == "":
+		return name
+	case strings.HasPrefix(c.Script, "-"):
+		return name + " " + c.Script
+	}
+	return name + " · " + filepath.Base(c.Script)
 }

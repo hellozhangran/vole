@@ -16,6 +16,33 @@ import (
 type Settings struct {
 	// Lang 是界面语言：zh / ko / en；空 = 跟随系统。
 	Lang string `json:"lang,omitempty"`
+	// RunawayOff 关掉失控进程提醒（默认开，所以存的是「关」，零值 = 开）。
+	RunawayOff bool `json:"runawayOff,omitempty"`
+	// Ignored 是用户选了「忽略这个命令」的命令，失控进程提醒不再报它们。
+	Ignored []Command `json:"ignored,omitempty"`
+}
+
+// Command 识别「同一个命令」：可执行文件路径 + 在跑的脚本（procargs.Script 的 key，可为空）。不按 PID，重启后照样认得。
+type Command struct {
+	Path   string `json:"path"`
+	Script string `json:"script,omitempty"`
+}
+
+// IsIgnored 报告这个命令是否在忽略列表里。
+func (s Settings) IsIgnored(c Command) bool {
+	for _, x := range s.Ignored {
+		if x == c {
+			return true
+		}
+	}
+	return false
+}
+
+// Update 读出当前设置、改一处、再写回：改一项时不会把别的设置冲掉。设置文件坏了时按默认设置改。
+func Update(path string, change func(*Settings)) (Settings, error) {
+	s, _ := Load(path)
+	change(&s)
+	return s, Save(path, s)
 }
 
 // DefaultPath 是设置文件的位置；取不到家目录时为空。

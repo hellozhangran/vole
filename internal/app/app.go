@@ -16,6 +16,7 @@ import (
 	"vole/internal/core/binloc"
 	"vole/internal/core/fsops"
 	"vole/internal/core/procs"
+	"vole/internal/core/runaway"
 	corestore "vole/internal/core/settings"
 	corestatus "vole/internal/core/status"
 	statusmole "vole/internal/core/status/mole"
@@ -26,6 +27,7 @@ import (
 	"vole/internal/features/menubar"
 	"vole/internal/features/settings"
 	"vole/internal/features/status"
+	"vole/internal/features/statusui"
 	"vole/internal/i18n"
 	"vole/internal/module"
 	"vole/internal/shell"
@@ -47,6 +49,27 @@ func Run() error {
 	go killOrphans(logDir)
 	// 状态 tab 和菜单栏面板共用一个 status 采集进程：谁先打开谁启动，都关了才停
 	stat := corestatus.NewShared(statusSource())
+	// 失控进程提醒：外壳在后台巡检（runaway.Monitor），结果放在 board 里，状态 tab 和菜单栏面板都读它
+	prefsPath := corestore.DefaultPath()
+	board := &runaway.Board{}
+	ignore := func(c corestore.Command) error { // 「忽略这个命令」：写进设置，马上从当前结果里去掉
+		_, err := corestore.Update(prefsPath, func(s *corestore.Settings) {
+			if !s.IsIgnored(c) {
+				s.Ignored = append(s.Ignored, c)
+			}
+		})
+		board.Drop(c)
+		return err
+	}
+	saved, _ := corestore.Load(prefsPath)
+	alerts := &shell.Alerts{
+		Board:   board,
+		Watch:   (&runaway.Monitor{Source: procs.PS{}, Settings: func() corestore.Settings { s, _ := corestore.Load(prefsPath); return s }}).Watch,
+		Enabled: !saved.RunawayOff,
+		Icon:    menubar.TrayAlertIcon,
+		Notice:  func(s runaway.Suspect) (string, string) { return statusui.Notice(s, time.Now(), env.Home) },
+		Tooltip: statusui.AlertText,
+	}
 
 	// 新增功能 = 在这里加一行
 	modules := []module.Module{
@@ -54,7 +77,7 @@ func Run() error {
 		apps.New(apps.NewBackend()),
 		// 「优化」发版前不做，先隐藏（作者 2026-11-10 决定）
 		analyze.New(src, env),
-		status.New(stat, procs.PS{}),
+		status.New(stat, procs.PS{}).WithRunaway(board, ignore),
 	}
 	// 开发 / 实测用：VOLE_START_TAB=status 启动时直接停在状态 tab
 	start := "analyze"
@@ -64,19 +87,20 @@ func Run() error {
 	bar := &shell.MenuBar{Icon: menubar.TrayIcon, Width: menubar.Width,
 		Panel: func(ctl shell.Controller) shell.Panel {
 			return menubar.New(menubar.Options{Source: stat, Host: ctl, Login: loginItem(),
-				Freed: func() fsops.Freed { return fsops.ReadFreed(logDir) }, Ports: sysenv.HardwarePorts})
+				Freed: func() fsops.Freed { return fsops.ReadFreed(logDir) }, Ports: sysenv.HardwarePorts, Runaway: board})
 		}}
-	prefs := func(shell.Controller) shell.Settings {
+	prefs := func(ctl shell.Controller) shell.Settings {
 		l := loginItem()
 		return settings.New(settings.Options{
-			Path:     corestore.DefaultPath(),
+			Path:     prefsPath,
+			Alerts:   ctl.SetAlerts,
 			FDA:      func() sysenv.Access { return sysenv.Probe().FullDiskAccess },
 			OpenFDA:  func() { _ = mygo.Shell.OpenExternal(fdaSettingsURL) },
 			Login:    settings.Login{Enabled: l.Enabled, Set: l.Set, Disabled: l.Disabled},
 			Relaunch: mygo.App.Relaunch,
 		})
 	}
-	return shell.Run(shell.Options{Name: "Vole", Version: Version, Modules: modules, DefaultID: start, MenuBar: bar, Settings: prefs})
+	return shell.Run(shell.Options{Name: "Vole", Version: Version, Modules: modules, DefaultID: start, MenuBar: bar, Settings: prefs, Alerts: alerts})
 }
 
 // fdaSettingsURL 打开「系统设置 › 隐私与安全性 › 完全磁盘访问」。

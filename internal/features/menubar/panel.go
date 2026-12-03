@@ -19,6 +19,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"vole/internal/core/fsops"
+	"vole/internal/core/runaway"
 	core "vole/internal/core/status"
 	ui2 "vole/internal/features/statusui"
 	"vole/internal/i18n"
@@ -31,6 +32,11 @@ import (
 //
 //go:embed tray@2x.png
 var TrayIcon []byte
+
+// TrayAlertIcon 是发现失控进程时的菜单栏图标：同一个剪影染成系统橙，不是 template（深浅色菜单栏都显眼）。
+//
+//go:embed tray-alert@2x.png
+var TrayAlertIcon []byte
 
 // Width 是面板宽度（pt）；高度随内容变（有没有电池、有没有清理记录），见 Height。
 const Width = 340
@@ -54,6 +60,7 @@ const (
 	toolsH   = 10*2 + buttonH // 底部卡：一排按钮
 	observeH = 1 + 8*2 + 18   // 底部卡里的分隔线 + 「清理观察」一行
 	errLineH = 18             // 开机启动设置失败的提示
+	alertH   = 32             // 顶部「发现 N 个失控进程」一行
 )
 
 // Host 是面板要外壳做的事。
@@ -77,6 +84,8 @@ type Options struct {
 	Login  Login                    // 开机时启动
 	Freed  func() fsops.Freed       // 读操作日志里的累计清理量（每次弹出读一次）
 	Ports  func() map[string]string // 网卡 → 硬件端口名（第一次弹出时读一次）
+	// Runaway 是失控进程巡检的当前结果（外壳在后台巡检）；有可疑进程时面板顶部提醒、高占用进程里加标签。可为 nil。
+	Runaway *runaway.Board
 }
 
 // Panel 是面板。
@@ -172,6 +181,9 @@ func (p *Panel) Height() int {
 	if p.loginErr != "" {
 		h += errLineH
 	}
+	if len(p.o.Runaway.Report().Suspects) > 0 {
+		h += alertH + gap
+	}
 	return int(math.Ceil(float64(h)))
 }
 
@@ -194,6 +206,7 @@ func (p *Panel) View(c *ui.Context) {
 	ui.Column(c).Fill().Padding(pad).Gap(gap).Radius(14).
 		LinearGradient(ui.LinearGradient{From: t.BgTop, To: t.BgBottom, Angle: 180, Oklab: true}).
 		Border(1, ui.RGBA(255, 255, 255, 0.08)).TextColor(t.Text).FontSize(kit.TextBody).Children(func() {
+		p.alert(c, t)
 		p.header(c, t, &s)
 		ui.Row(c.Key("row1")).FillWidth().Height(cardH).Shrink(0).Gap(gap).Children(func() {
 			p.cpuCard(c, t, &s)
@@ -450,15 +463,24 @@ func (p *Panel) procs(c *ui.Context, t kit.Theme, s *core.Snapshot) {
 			ui2.Note(c, t, ui2.Waiting)
 			return
 		}
+		suspects := p.o.Runaway.Report().Suspects
 		ui.Column(c).FillWidth().Children(func() { // 行之间不留间距，行高已经够
 			for _, pr := range list {
+				sp, bad := suspectOf(suspects, pr.PID)
 				b := ui.ButtonBase(c.Key(fmt.Sprint("proc-", pr.PID))).Label(i18n.T("查看进程 ")+pr.Name).FillWidth().Height(procRowH).
 					Padding(0, 6).Margin(0, -6).Gap(8).Radius(kit.RadiusS).Justify(ui.Start)
 				if b.Hovered() {
 					b.Background(t.Hover)
 				}
 				b.Children(func() {
-					ui.Text(c, pr.Name).FontSize(kit.TextBody).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+					if !bad {
+						ui.Text(c, pr.Name).FontSize(kit.TextBody).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+					} else { // 失控进程：橙色名字带脚本，后面一个标签
+						ui.Text(c, ui2.SuspectName(sp)).FontSize(kit.TextBody).TextColor(alertColor).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						if tag := ui2.ShortTag(sp); tag != "" { // 面板窄：只写「失控」/「孤儿」，时长在状态 tab 里看
+							ui.Text(c, tag).FontSize(kit.TextCaption).TextColor(alertColor).Padding(1, 5).Radius(kit.RadiusS).Background(alertColor.Alpha(0.16)).SingleLine().Shrink(0)
+						}
+					}
 					ui.Text(c, fmt.Sprintf("%.1f%%", pr.CPU)).Font(kit.Mono).FontSize(kit.TextSecondary).TextColor(t.Muted).Width(cpuW).TextAlign(ui.End).SingleLine()
 					ui.Text(c, kit.HumanSize(int64(pr.MemBytes))).Font(kit.Mono).FontSize(kit.TextSecondary).TextColor(t.Muted).Width(memW).TextAlign(ui.End).SingleLine()
 				})
@@ -543,4 +565,38 @@ func (p *Panel) loginButton(c *ui.Context, t kit.Theme) {
 			p.loginOn = p.o.Login.Enabled()
 		}
 	})
+}
+
+// alertColor 是失控进程提醒用的橙色（和菜单栏的提醒图标一样）。
+var alertColor = ui.Hex("#ff9500")
+
+// alert 是面板顶部的「发现 N 个失控进程」：点它打开状态 tab。没有可疑进程时不画。
+func (p *Panel) alert(c *ui.Context, t kit.Theme) {
+	r := p.o.Runaway.Report()
+	if len(r.Suspects) == 0 {
+		return
+	}
+	text := ui2.AlertText(len(r.Suspects))
+	b := ui.ButtonBase(c.Key("alert")).Label(text).FillWidth().Height(alertH).Shrink(0).Padding(0, 12).Gap(8).
+		Radius(kit.RadiusM).Background(alertColor.Alpha(0.18)).Justify(ui.Start)
+	if b.Hovered() {
+		b.Background(alertColor.Alpha(0.26))
+	}
+	b.Children(func() {
+		kit.Dot(c, alertColor, 8)
+		ui.Text(c, text).FontSize(kit.TextBody).FontWeight(kit.WeightSemibold).TextColor(alertColor).SingleLine()
+		ui.Spacer(c)
+		ui.Text(c, i18n.T("查看")+" ›").FontSize(kit.TextSecondary).TextColor(t.Muted).SingleLine()
+	})
+	b.OnClick(func() { p.o.Host.ShowMain("status") })
+}
+
+// suspectOf 按 PID 找失控进程（Mole 的进程列表没有启动时间，只能按 PID 对）。
+func suspectOf(list []runaway.Suspect, pid int) (runaway.Suspect, bool) {
+	for _, s := range list {
+		if s.PID == pid {
+			return s, true
+		}
+	}
+	return runaway.Suspect{}, false
 }

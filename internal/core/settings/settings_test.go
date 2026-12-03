@@ -5,13 +5,14 @@ package settings
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
 func TestLoadSave(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "Vole", "settings.json")
 	// 还没有文件：默认设置，不算错
-	if s, err := Load(path); err != nil || s != (Settings{}) {
+	if s, err := Load(path); err != nil || !reflect.DeepEqual(s, Settings{}) {
 		t.Fatalf("%+v %v", s, err)
 	}
 	if err := Save(path, Settings{Lang: "ko"}); err != nil {
@@ -33,7 +34,7 @@ func TestLoadSave(t *testing.T) {
 	}
 	// 内容坏了：返回默认设置和错误
 	_ = os.WriteFile(path, []byte("{"), 0o600)
-	if s, err := Load(path); err == nil || s != (Settings{}) {
+	if s, err := Load(path); err == nil || !reflect.DeepEqual(s, Settings{}) {
 		t.Fatalf("%+v %v", s, err)
 	}
 	// 不认识的字段忽略
@@ -43,5 +44,24 @@ func TestLoadSave(t *testing.T) {
 	}
 	if Load(""); Save("", Settings{}) == nil {
 		t.Fatal("没有路径时保存应报错")
+	}
+}
+
+func TestUpdateKeepsOtherFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if _, err := Update(path, func(s *Settings) { s.Lang = "en" }); err != nil {
+		t.Fatal(err)
+	}
+	py := Command{Path: "/opt/homebrew/bin/python3", Script: "/Users/a/train.py"}
+	if _, err := Update(path, func(s *Settings) { s.Ignored = append(s.Ignored, py); s.RunawayOff = true }); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Load(path)
+	if err != nil || s.Lang != "en" || !s.RunawayOff || !s.IsIgnored(py) || s.IsIgnored(Command{Path: py.Path}) {
+		t.Fatalf("%+v %v", s, err)
+	}
+	// 默认（零值）是开着提醒、什么都不忽略
+	if d := (Settings{}); d.RunawayOff || d.IsIgnored(py) {
+		t.Fatal("默认应开着提醒")
 	}
 }

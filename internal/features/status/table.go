@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 	ui2 "vole/internal/features/statusui"
 	"vole/internal/i18n"
 
@@ -116,6 +117,18 @@ func (m *Module) th(c *ui.Context, t kit.Theme, label, name string, col sortCol,
 // procRow 一行进程。持续高 CPU 的行左侧加色条、数值变色（黄 / 红两档，阈值见 procs.go）。
 func (m *Module) procRow(c *ui.Context, t kit.Theme, p procs.Proc) {
 	name, sub := displayName(p)
+	sp, bad := m.suspect(p)
+	// 解释器在跑的脚本接在副名称后面：几个 python3 也能分开（「python3 · train.py」）
+	script := p.Script
+	if bad && sp.Script != "" {
+		script = sp.Script
+	}
+	switch {
+	case script != "" && sub != "":
+		sub += " · " + script
+	case script != "":
+		sub = script
+	}
 	row := ui.Row(c.Key(keyOf(p))).Label(i18n.T("进程 ")+p.Name).FillWidth().Height(kit.RowTable).Padding(0, 16).Gap(8)
 	if row.Hovered() {
 		row.Background(t.Hover)
@@ -143,6 +156,17 @@ func (m *Module) procRow(c *ui.Context, t kit.Theme, p procs.Proc) {
 			ui.Text(c, name).FontSize(kit.TextBody).FontWeight(kit.WeightSemibold).SingleLine().Ellipsis("…").MinWidth(0).Shrink(0)
 			if sub != "" {
 				ui.Text(c, sub).Font(kit.Mono).FontSize(kit.TextCaption).TextColor(t.Faint).SingleLine().Ellipsis("…").MinWidth(0)
+			}
+			if bad {
+				for i, tag := range ui2.SuspectTags(sp, time.Now()) {
+					col := ui2.Red
+					if i > 0 || !sp.Runaway {
+						col = ui2.Orange // 孤儿用橙色
+					}
+					ui.Text(c, tag).FontSize(kit.TextCaption).FontWeight(kit.WeightSemibold).TextColor(col).
+						Padding(1, 6).Radius(kit.RadiusS).Background(col.Alpha(0.16)).SingleLine().Shrink(0).
+						Tooltip(ui2.SuspectLauncher(sp))
+				}
 			}
 			if m.pinned(p) {
 				ui.Icon(c, pinIcon).Size(kit.IconS, kit.IconS).Shrink(0).TextColor(t.Accent).Tooltip(i18n.T("已固定在顶部"))

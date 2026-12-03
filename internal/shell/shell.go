@@ -24,6 +24,8 @@ type Options struct {
 	MenuBar       *MenuBar        // 非空：常驻菜单栏，关主窗口不退出
 	// Settings 非空时：应用菜单里加「设置… ⌘,」，在主窗口里弹出设置面板。
 	Settings func(ctl Controller) Settings
+	// Alerts 非空时（且有菜单栏）：后台巡检失控进程，提醒见 alerts.go。
+	Alerts *Alerts
 }
 
 // Settings 是设置面板：Open 在每次打开前重新读状态，View 在打开时画遮罩和面板（open 置 false 即关闭）。
@@ -53,6 +55,7 @@ type Panel interface {
 type Controller interface {
 	ShowMain(tab string) // 打开（必要时重新显示）主窗口；tab 非空时切过去
 	OpenSettings()       // 打开主窗口并弹出设置面板
+	SetAlerts(on bool)   // 打开 / 关闭失控进程提醒
 	Quit()
 }
 
@@ -75,6 +78,14 @@ type Shell struct {
 
 	settings     Settings
 	settingsOpen bool
+
+	// 失控进程提醒（alerts.go）
+	alertTasks   *task.Runner
+	alertsWanted bool // 设置里开着
+	alertsOn     bool // 正在巡检
+	alerting     bool // 菜单栏图标是提醒样式
+	notified     map[alertKey]bool
+	notify       func(id, title, body string) // 发系统通知；测试里替换
 }
 
 // newShell 创建外壳并初始化所有模块；post 把函数排到主线程（窗口里是 win.Update，测试里是队列）。
@@ -171,6 +182,19 @@ func Run(opts Options) error {
 			// 菜单栏起不来时退回普通窗口 app：关窗就退出
 			fmt.Fprintln(os.Stderr, i18n.T("菜单栏图标创建失败："), err)
 			s.noMenuBar = true
+		}
+		if a := opts.Alerts; a != nil {
+			s.alertTasks = task.NewRunner(post)
+			s.runners = append(s.runners, s.alertTasks)
+			s.notify = showNotification
+			a.Board.OnChange(func() { post(s.refreshAlerts) }) // 用户忽略了某个命令：图标马上跟着变
+			s.SetAlerts(a.Enabled)
+		}
+	})
+	// 点失控进程的通知（包括上次运行留下的）：打开状态 tab 并定位
+	mygo.App.OnNotificationClick(func(id string) {
+		if pid, ok := notificationPID(id); ok && s != nil {
+			s.openSuspect(pid)
 		}
 	})
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
